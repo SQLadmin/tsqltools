@@ -1,3 +1,4 @@
+-- 2026-12-20 v1.1: Preserve schema and Unicode identifiers. Preview selected tables before activation.
 /*****************************************************************
                  -------------------------------------
                  tsqltools - RDS Add CDC
@@ -12,7 +13,7 @@ all are in DBAdmin database,
 
 USE DBAdmin
 GO
-EXEC sp_add_cdc 'DBAdmin'
+EXEC dbo.sp_add_cdc 'DBAdmin' -- preview. Pass @apply=1 to enable CDC.
 
 -------------------------------------------------------------------
 
@@ -33,67 +34,41 @@ IF OBJECT_ID('dbo.sp_add_cdc') IS NULL
   EXEC ('CREATE PROCEDURE dbo.sp_add_cdc AS RETURN 0;');
 GO
 
-ALTER PROCEDURE [dbo].[sp_add_cdc]
-    @cdcdbname NVARCHAR(100)
-as begin
-    exec msdb.dbo.rds_cdc_enable_db @cdcdbname
-    DECLARE @name VARCHAR(50)
-    -- For PrimaryKey Tables
-    DECLARE primary_tbl_cursor CURSOR FOR  
-SELECT t1.table_name
-    FROM INFORMATION_SCHEMA.TABLES t1
-        Join INFORMATION_SCHEMA.TABLE_CONSTRAINTS t2 on t1.TABLE_NAME=t2.TABLE_NAME
-        Join sys.tables t3 on t1.table_name = t3.name
-    WHERE t1.TABLE_TYPE='BASE TABLE' and t2.CONSTRAINT_TYPE='PRIMARY KEY' and t1.table_schema !='cdc' and t3.is_tracked_by_cdc=0;
-    OPEN primary_tbl_cursor
-    FETCH NEXT FROM primary_tbl_cursor INTO @name
-    WHILE @@FETCH_STATUS = 0   
+ALTER PROCEDURE dbo.sp_add_cdc
+    @cdcdbname sysname,
+    @apply bit = 0
+AS
 BEGIN
-        declare @primary int = 1
-        declare @p_schema nvarchar(100)=(select table_schema
-        FROM INFORMATION_SCHEMA.TABLES
-        where TABLE_NAME=@name)
-        declare @p_tbl nvarchar(100)=(select table_name
-        FROM INFORMATION_SCHEMA.TABLES
-        where TABLE_NAME=@name)
-        exec sys.sp_cdc_enable_table 
-@source_schema = @p_schema, 
-@source_name = @p_tbl, 
-@role_name = NULL, 
-@supports_net_changes = @primary
+    SET NOCOUNT ON;
+    IF @cdcdbname IS NULL OR @cdcdbname <> DB_NAME()
+        THROW 50001, 'Run from the named target database.', 1;
 
-        FETCH NEXT FROM primary_tbl_cursor INTO @name
-    END
-    CLOSE primary_tbl_cursor
-    DEALLOCATE primary_tbl_cursor
+    SELECT s.name AS schema_name, t.name AS table_name,
+           CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i
+                 WHERE i.object_id=t.object_id AND i.is_primary_key=1)
+                 THEN 1 ELSE 0 END AS bit) AS net_changes
+    INTO #targets
+    FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
+    WHERE t.is_ms_shipped=0 AND t.is_tracked_by_cdc=0 AND s.name <> N'cdc';
 
-    -- For Non-PrimaryKey Tables
-
-    DECLARE nonprimary_cursor CURSOR FOR  
-SELECT table_name
-    FROM INFORMATION_SCHEMA.TABLES Join sys.tables t3 on table_name = t3.name
-    where TABLE_NAME not in (select table_name
-        from INFORMATION_SCHEMA.TABLE_CONSTRAINTS) and table_schema !='cdc' and TABLE_NAME !='systranschemas' and t3.is_tracked_by_cdc=0;
-
-    OPEN nonprimary_cursor
-    FETCH NEXT FROM nonprimary_cursor INTO @name
-    WHILE @@FETCH_STATUS = 0   
-BEGIN
-        declare @n_primary int = 0
-        declare @n_schema nvarchar(100)=(select table_schema
-        FROM INFORMATION_SCHEMA.TABLES
-        where TABLE_NAME=@name)
-        declare @n_tbl nvarchar(100)=(select table_name
-        FROM INFORMATION_SCHEMA.TABLES
-        where TABLE_NAME=@name)
-        exec sys.sp_cdc_enable_table 
-@source_schema = @n_schema, 
-@source_name = @n_tbl, 
-@role_name = NULL, 
-@supports_net_changes = @n_primary
-
-        FETCH NEXT FROM nonprimary_cursor INTO @name
-    END
-    CLOSE nonprimary_cursor
-    DEALLOCATE nonprimary_cursor
-END
+    IF ISNULL(@apply,0)=0
+    BEGIN
+        SELECT * FROM #targets ORDER BY schema_name, table_name;
+        RETURN;
+    END;
+    IF EXISTS (SELECT 1 FROM sys.databases WHERE database_id=DB_ID() AND is_cdc_enabled=0)
+        EXEC msdb.dbo.rds_cdc_enable_db @cdcdbname;
+    DECLARE @s sysname, @t sysname, @net bit;
+    DECLARE targets CURSOR LOCAL FAST_FORWARD FOR SELECT * FROM #targets;
+    OPEN targets;
+    FETCH NEXT FROM targets INTO @s,@t,@net;
+    WHILE @@FETCH_STATUS=0
+    BEGIN
+        EXEC sys.sp_cdc_enable_table @source_schema=@s, @source_name=@t,
+             @role_name=NULL, @supports_net_changes=@net;
+        FETCH NEXT FROM targets INTO @s,@t,@net;
+    END;
+    CLOSE targets;
+    DEALLOCATE targets;
+END;
+GO

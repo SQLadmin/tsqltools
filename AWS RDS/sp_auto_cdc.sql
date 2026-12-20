@@ -1,3 +1,4 @@
+-- 2026-12-20 v1.1: Use this DDL event directly and test the primary key by object ID. Fresh installations only.
 /*****************************************************************
                  -------------------------------------
                  tsqltools - RDS - Auto CDC
@@ -49,39 +50,28 @@ CREATE TRIGGER [auto_cdc] ON Database
 FOR CREATE_TABLE  
 AS 
 DECLARE       @eventInfo XML 
-SET           @eventInfo = EVENTDATA() 
-INSERT INTO DBSchema_Change_Log
+SET           @eventInfo = EVENTDATA()
+DECLARE @tbl sysname = @eventInfo.value('(/EVENT_INSTANCE/ObjectName)[1]', 'nvarchar(128)');
+DECLARE @schemaname sysname = @eventInfo.value('(/EVENT_INSTANCE/SchemaName)[1]', 'nvarchar(128)');
+IF @schemaname = N'cdc' OR TRIGGER_NESTLEVEL() > 1 RETURN; 
+INSERT INTO dbo.DBSchema_Change_Log
 VALUES
     (
-        REPLACE(CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/PostTime)')),'T', ' '),
-        CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/LoginName)')),
-        CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/UserName)')),
-        CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/DatabaseName)')),
-        CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/SchemaName)')),
-        CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/ObjectName)')),
-        CONVERT(VARCHAR(50),@eventInfo.query('data(/EVENT_INSTANCE/ObjectType)')),
+        REPLACE(CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/PostTime)')),'T', ' '),
+        CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/LoginName)')),
+        CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/UserName)')),
+        CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/DatabaseName)')),
+        CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/SchemaName)')),
+        CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/ObjectName)')),
+        CONVERT(NVARCHAR(128),@eventInfo.query('data(/EVENT_INSTANCE/ObjectType)')),
         CONVERT(VARCHAR(MAX),@eventInfo.query('data(/EVENT_INSTANCE/TSQLCommand/CommandText)')) 
 ) 
  
-declare @tbl varchar(100) =(select top(1)
-    OBJECTname
-from DBSchema_Change_Log
-order by recordid desc)
- DECLARE @schemaname varchar(100) =(select top(1)
-    schemaname
-from DBSchema_Change_Log
-order by recordid desc)
-DECLARE @primarykey int =( select case CONSTRAINT_TYPE when 'PRIMARY KEY' THen 1   else 0 end as PRIMARYkey
-from INFORMATION_SCHEMA.TABLE_CONSTRAINTS
-where TABLE_NAME=@tbl and TABLE_SCHEMA=@schemaname)
- 
-exec sys.sp_cdc_enable_table 
-@source_schema = @schemaname, 
-@source_name = @tbl, 
-@role_name = NULL, 
-@supports_net_changes = @primarykey 
+
+DECLARE @id int = OBJECT_ID(QUOTENAME(@schemaname)+N'.'+QUOTENAME(@tbl),N'U');
+IF @id IS NULL RETURN;
+DECLARE @primarykey bit = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes
+    WHERE object_id=@id AND is_primary_key=1) THEN 1 ELSE 0 END;
+EXEC sys.sp_cdc_enable_table @source_schema=@schemaname, @source_name=@tbl,
+     @role_name=NULL, @supports_net_changes=@primarykey;
 GO
---Enable the Trigger 
-ENABLE TRIGGER [auto_cdc] ON database
-GO
- 
